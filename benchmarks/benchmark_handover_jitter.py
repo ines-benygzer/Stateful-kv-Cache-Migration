@@ -1,4 +1,4 @@
-"""Reproducible Crossover Benchmark: Stateful KV Handover vs. Cold Re-prefill.
+"""Reproducible Benchmark: Stateful KV Handover vs. Local Recomputation.
 
 Empirically characterizes the crossover interval where stateful KV-cache transfer
 outperforms cold prompt recomputation on destination workers.
@@ -108,7 +108,8 @@ def run_crossover_benchmark(
         prefill_times = []
         step_times = []
         cold_ttfrts = []
-
+        cloud_cold_5g_ttfrts = []
+        cloud_cold_dc_ttfrts = []
         fp16_ser_times = []
         fp16_deser_times = []
         fp16_bytes_list = []
@@ -137,6 +138,26 @@ def run_crossover_benchmark(
             t_step = (time.perf_counter() - t1) * 1000.0
 
             cold_ttfrt = t_prefill + t_step
+
+            # Model-based cloud cold-start estimate (not measured cloud latency)
+            prompt_bytes = seq_len * 4 + 128
+
+            prompt_net_5g = profile_5g.calculate_total_latency_ms(
+                prompt_bytes, with_jitter=True
+            )
+            prompt_net_dc = profile_dc.calculate_total_latency_ms(
+                prompt_bytes, with_jitter=True
+            )
+
+            cloud_prefill_ms = seq_len * 0.18
+            cloud_first_decode_ms = 16.0
+
+            cloud_cold_5g_ttfrts.append(
+                prompt_net_5g + cloud_prefill_ms + cloud_first_decode_ms
+            )
+            cloud_cold_dc_ttfrts.append(
+                prompt_net_dc + cloud_prefill_ms + cloud_first_decode_ms
+            )
             prefill_times.append(t_prefill)
             step_times.append(t_step)
             cold_ttfrts.append(cold_ttfrt)
@@ -188,6 +209,8 @@ def run_crossover_benchmark(
         row = {
             "seq_len": seq_len,
             "cold_ttfrt": compute_stats(cold_ttfrts),
+            "cloud_cold_5g": compute_stats(cloud_cold_5g_ttfrts),
+            "cloud_cold_dc": compute_stats(cloud_cold_dc_ttfrts),
             "prefill": compute_stats(prefill_times),
             "step": compute_stats(step_times),
             "fp16_mb": float(np.median(fp16_bytes_list)) / 1_000_000.0,
@@ -209,28 +232,44 @@ def run_crossover_benchmark(
         )
 
     # 2. Print Comprehensive Aggregated Table
-    print("\n" + "=" * 145)
-    print("AGGREGATED BENCHMARK AUDIT: MEDIAN & IQR (ms) [Simulated Network + Measured Compute/Serialization]")
-    print("=" * 145)
+        print("\n" + "=" * 190)
+    print("AGGREGATED BENCHMARK AUDIT: MEDIAN & IQR (ms)")
+    print("Local recomputation is measured; cloud cold-start is model-estimated.")
+    print("=" * 190)
+
     header = (
-        f"{'Seq Len':<8} | "
-        f"{'Cold Re-prefill Median (IQR)':<28} | "
-        f"{'5G Mig FP16 Median (IQR)':<25} | "
-        f"{'5G Mig INT8 Median (IQR)':<25} | "
-        f"{'DC Mig FP16 Median (IQR)':<25} | "
-        f"{'DC Mig INT8 Median (IQR)':<25}"
+        f"{'Seq Len':<9} | "
+        f"{'Local Recompute':<24} | "
+        f"{'Cloud Cold 5G*':<24} | "
+        f"{'Cloud Cold DC*':<24} | "
+        f"{'5G FP16 Handover':<24} | "
+        f"{'5G INT8 Handover':<24} | "
+        f"{'DC FP16 Handover':<24} | "
+        f"{'DC INT8 Handover':<24}"
     )
     print(header)
-    print("-" * 145)
-    for r in aggregated_results:
-        c_str = f"{r['cold_ttfrt']['median']:>7.1f} ms (IQR {r['cold_ttfrt']['iqr']:>5.1f} ms)"
-        g5_fp_str = f"{r['est_5g_fp16']['median']:>7.1f} ms (IQR {r['est_5g_fp16']['iqr']:>5.1f} ms)"
-        g5_i8_str = f"{r['est_5g_int8']['median']:>7.1f} ms (IQR {r['est_5g_int8']['iqr']:>5.1f} ms)"
-        dc_fp_str = f"{r['est_dc_fp16']['median']:>7.1f} ms (IQR {r['est_dc_fp16']['iqr']:>5.1f} ms)"
-        dc_i8_str = f"{r['est_dc_int8']['median']:>7.1f} ms (IQR {r['est_dc_int8']['iqr']:>5.1f} ms)"
-        print(f"{r['seq_len']:<8} | {c_str:<28} | {g5_fp_str:<25} | {g5_i8_str:<25} | {dc_fp_str:<25} | {dc_i8_str:<25}")
-    print("=" * 145)
+    print("-" * 190)
 
+    for r in aggregated_results:
+        def fmt(key):
+            return (
+                f"{r[key]['median']:.1f} ms "
+                f"(IQR {r[key]['iqr']:.1f})"
+            )
+
+        print(
+            f"{r['seq_len']:<9} | "
+            f"{fmt('cold_ttfrt'):<24} | "
+            f"{fmt('cloud_cold_5g'):<24} | "
+            f"{fmt('cloud_cold_dc'):<24} | "
+            f"{fmt('est_5g_fp16'):<24} | "
+            f"{fmt('est_5g_int8'):<24} | "
+            f"{fmt('est_dc_fp16'):<24} | "
+            f"{fmt('est_dc_int8'):<24}"
+        )
+
+    print("* Cloud cold-start values are estimates, not measured cloud timings.")
+    print("=" * 190)
     # 3. Component Breakdown Table
     print("\n" + "=" * 125)
     print("MEASURED COMPONENT BREAKDOWN (Median ms, Serialization Excludes Error Diagnostics)")
@@ -269,7 +308,7 @@ def run_crossover_benchmark(
 
   
     def find_crossover_interval(metric_name: str, label: str):
-        # Positive difference means migration is faster than cold re-prefill.
+        # Positive difference means migration is faster than local recomputation.
         diffs = [
             r["cold_ttfrt"]["median"] - r[metric_name]["median"]
             for r in aggregated_results
@@ -293,7 +332,7 @@ def run_crossover_benchmark(
 
         if all(d == 0 for d in diffs):
             print(
-                f">> {label} ties Cold Re-prefill at every tested sequence length.\n"
+                f">> {label} ties Local Recompute at every tested sequence length.\n"
             )
             return
 
@@ -309,7 +348,7 @@ def run_crossover_benchmark(
 
                 print(
                     f">> {label} changes from {before} to {after} relative "
-                    f"to Cold Re-prefill between {seq_lens[i]} and "
+                    f"to Local Recompute between {seq_lens[i]} and "
                     f"{seq_lens[i + 1]} tokens.\n"
                     f"   Cold-minus-migration differences: "
                     f"{d1:.1f} ms -> {d2:.1f} ms.\n"
@@ -320,7 +359,7 @@ def run_crossover_benchmark(
             elif d1 == 0 or d2 == 0:
                 idx = i if d1 == 0 else i + 1
                 print(
-                    f">> {label} ties Cold Re-prefill at "
+                    f">> {label} ties Local Recompute at "
                     f"{seq_lens[idx]} tokens.\n"
                 )
                 found_transition = True
@@ -358,7 +397,7 @@ def run_crossover_benchmark(
     g5_int8_q1 = [r["est_5g_int8"]["q1"] for r in aggregated_results]
     g5_int8_q3 = [r["est_5g_int8"]["q3"] for r in aggregated_results]
 
-    ax1.plot(seq_lens, cold_med, 'r--o', linewidth=2.2, markersize=7, label='Cold Re-prefill (Compute Bound)')
+    ax1.plot(seq_lens, cold_med, 'r--o', linewidth=2.2, markersize=7, label='Local Recompute (Measured; No Network)')
     ax1.fill_between(seq_lens, cold_q1, cold_q3, color='red', alpha=0.12)
 
     ax1.plot(seq_lens, g5_fp16_med, 'b-s', linewidth=2.0, markersize=6, label='Stateful Migration (FP16 Raw)')
@@ -382,7 +421,7 @@ def run_crossover_benchmark(
     dc_int8_q1 = [r["est_dc_int8"]["q1"] for r in aggregated_results]
     dc_int8_q3 = [r["est_dc_int8"]["q3"] for r in aggregated_results]
 
-    ax2.plot(seq_lens, cold_med, 'r--o', linewidth=2.2, markersize=7, label='Cold Re-prefill (Compute Bound)')
+    ax2.plot(seq_lens, cold_med, 'r--o', linewidth=2.2, markersize=7, label='Local Recompute (Measured; No Network)')
     ax2.fill_between(seq_lens, cold_q1, cold_q3, color='red', alpha=0.12)
 
     ax2.plot(seq_lens, dc_fp16_med, 'b-s', linewidth=2.0, markersize=6, label='Stateful Migration (FP16 Raw)')
