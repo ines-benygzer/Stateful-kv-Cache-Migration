@@ -232,7 +232,7 @@ def run_crossover_benchmark(
         )
 
     # 2. Print Comprehensive Aggregated Table
-        print("\n" + "=" * 190)
+    print("\n" + "=" * 190)
     print("AGGREGATED BENCHMARK AUDIT: MEDIAN & IQR (ms)")
     print("Local recomputation is measured; cloud cold-start is model-estimated.")
     print("=" * 190)

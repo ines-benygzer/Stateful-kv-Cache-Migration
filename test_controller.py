@@ -19,8 +19,13 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from core.controller import (
+    AlwaysCloudReprefillController,
+    AlwaysEdgeController,
     ContinuumController,
+    ModelKVConfig,
     NaiveCarbonController,
+    SLABandwidthOnlyController,
+    WORKLOAD_PRIORS,
     load_carbon_trace,
     DEFAULT_DEVICE_PROFILES,
 )
@@ -136,6 +141,88 @@ class TestContinuumController(unittest.TestCase):
         first_point = trace[0]
         self.assertIn("carbon_intensity_gco2_kwh", first_point)
         self.assertIn("grid_signal", first_point)
+
+    def test_model_kv_config_from_hf_config(self):
+        """Verifies dynamic KV payload sizing for non-default model configs."""
+        class DummyConfig:
+            num_hidden_layers = 32
+            num_key_value_heads = 8
+            head_dim = 128
+
+        cfg = ModelKVConfig.from_hf_config(DummyConfig())
+        cc = ContinuumController(model_kv_config=cfg)
+        # 32 layers * 2 (K+V) * 8 heads * 128 dim * 2 bytes = 131072 bytes/token
+        self.assertEqual(
+            cc.estimate_cache_payload_bytes(100, mode="fp16"),
+            100 * 131072 + cfg.fp16_metadata_bytes,
+        )
+        self.assertEqual(
+            cc.estimate_cache_payload_bytes(100, mode="int8"),
+            100 * 65536 + cfg.int8_metadata_bytes,
+        )
+
+    def test_jitter_margin_blocks_borderline_sla(self):
+        """Verifies sla_confidence_z rejects borderline migrations that risk jitter breaches."""
+        acts_zero_z = self.controller.evaluate_all_actions(
+            current_seq_len=512,
+            remaining_tokens=200,
+            sla_budget_ms=650.0,
+            network_profile_name="5g_edge_uplink",
+            edge_carbon_intensity=450.0,
+            cloud_carbon_intensity=85.0,
+            sla_confidence_z=0.0,
+        )
+        ttfrt_int8 = acts_zero_z["MIGRATE_INT8"].estimated_ttfrt_ms
+        # Pick budget strictly between ttfrt and ttfrt + 1.645 * jitter
+        tight_budget = ttfrt_int8 + 2.0
+        dec_risky = self.controller.decide(
+            current_seq_len=512,
+            remaining_tokens=200,
+            sla_budget_ms=tight_budget,
+            network_profile_name="5g_edge_uplink",
+            edge_carbon_intensity=450.0,
+            cloud_carbon_intensity=85.0,
+            sla_confidence_z=0.0,
+        )
+        dec_safe = self.controller.decide(
+            current_seq_len=512,
+            remaining_tokens=200,
+            sla_budget_ms=tight_budget,
+            network_profile_name="5g_edge_uplink",
+            edge_carbon_intensity=450.0,
+            cloud_carbon_intensity=85.0,
+            sla_confidence_z=1.645,
+        )
+        self.assertTrue(dec_risky.action_name in ("MIGRATE_INT8", "COLD_REPREFILL"))
+        # Under safe margin, INT8 is rejected (COLD_REPREFILL or STAY_LOCAL chosen instead)
+        self.assertNotEqual(dec_safe.action_name, "MIGRATE_INT8")
+
+    def test_uncertain_policy_and_baselines(self):
+        """Verifies decide_under_uncertainty avoids migration on short RAG Q&A under slow WAN."""
+        dec_rag = self.controller.decide_under_uncertainty(
+            current_seq_len=1536,
+            workload_prior=WORKLOAD_PRIORS["rag_short_qa"],
+            sla_budget_ms=2500.0,
+            network_profile_name="constrained_edge_wan",
+            edge_carbon_intensity=400.0,
+            cloud_carbon_intensity=85.0,
+        )
+        self.assertEqual(dec_rag.action_name, "STAY_LOCAL")
+
+        always_edge = AlwaysEdgeController(self.controller).decide(
+            512, 200, 1000.0, "5g_edge_uplink", 400.0, 85.0
+        )
+        self.assertEqual(always_edge.action_name, "STAY_LOCAL")
+
+        always_cold = AlwaysCloudReprefillController(self.controller).decide(
+            512, 200, 1000.0, "5g_edge_uplink", 400.0, 85.0
+        )
+        self.assertEqual(always_cold.action_name, "COLD_REPREFILL")
+
+        sla_only = SLABandwidthOnlyController(self.controller).decide(
+            512, 200, 1000.0, "5g_edge_uplink", 400.0, 85.0
+        )
+        self.assertNotEqual(sla_only.action_name, "STAY_LOCAL")
 
 
 if __name__ == "__main__":

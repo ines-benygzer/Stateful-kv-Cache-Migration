@@ -126,7 +126,10 @@ def test_generation_continuation():
 
     # 4. Test Handover with INT8 Serialization
     print("\n--- 4. Testing Handover with Mode='int8' ---")
-    payload_int8, metrics_int8 = KVCacheSerializer.serialize_handover_state(raw_state_dict, mode="int8")
+    payload_int8, metrics_int8 = KVCacheSerializer.serialize_handover_state(
+        raw_state_dict, mode="int8", compute_error_metrics=True
+    )
+    assert metrics_int8["max_abs_error"] > 0.0, "Expected non-zero quantization error diagnostics for INT8"
     restored_int8_state, stats_int8 = KVCacheSerializer.deserialize_handover_state(
         payload_int8, target_device=worker.device
     )
